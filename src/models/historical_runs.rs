@@ -103,6 +103,12 @@ impl RunMetadata {
 /// A JSON-friendly data structure, used for vega-lite Stack figures
 /// https://vega.github.io/vega-lite/docs/stack.html
 pub struct RunMetadataStack {
+  /// unique per-run sequence key in this chart series (prevents Vega-Lite from collapsing
+  /// runs that share the same displayed timestamp bucket into a 200%+ stacked bar)
+  pub run_id: usize,
+  /// true when this run still had unfinished tasks (`in_progress > 0`, including paused/blocked
+  /// tasks folded from `total - terminal`) — lets the chart toggle intermediate runs on/off
+  pub has_in_progress: bool,
   /// type of messages
   pub severity: String,
   /// raw severity index
@@ -121,24 +127,27 @@ pub struct RunMetadataStack {
   pub description: String,
 }
 impl RunMetadataStack {
-  /// Transforms to a vega-lite Stack -near representation
+  /// Transforms to a vega-lite Stack -near representation.
+  ///
+  /// Every included run receives a distinct `run_id` so the chart always plots one 100% column per
+  /// run even when two runs start in the same minute (or same second, or an open run overlaps a
+  /// closed run). Previously this only deduplicated exact second-precision `start_time` strings on
+  /// closed runs while Vega bucketed x by `yearmonthdatehoursminutes`, causing same-minute runs
+  /// (and open+closed collisions) to sum into a 200% bar.
+  ///
+  /// Any gap between `total` and `fatal + error + warning + no_problem + in_progress` (caused by
+  /// `Blocked` / paused tasks that older `mark_completed` snapshots omitted from `in_progress`) is
+  /// folded into `in_progress` so paused/partial historical runs still sum to 100% rather than
+  /// rendering as short stubs, and are flagged via `has_in_progress` for the intermediate-run
+  /// toggle.
   pub fn transform(runs_meta: &[RunMetadata]) -> Vec<RunMetadataStack> {
-    let mut start_time_guard = HashSet::new();
     let mut runs_meta_vega = Vec::new();
+    let mut run_id: usize = 0;
     for run in runs_meta.iter() {
       // skip extension runs from Vega report, too noisy
       // Tip: rename the "description" field if you want the run included
       if run.description == "extending corpus with more entries" {
         continue;
-      }
-      // Avoid adding more than one run at a given start_time for the vega metadata stack,
-      // as vega wrongly combines the data into a single entry.
-      if !run.start_time.is_empty() && !run.end_time.is_empty() {
-        if start_time_guard.contains(&run.start_time) {
-          continue;
-        } else {
-          start_time_guard.insert(run.start_time.clone());
-        }
       }
       let total = run.field_f32("total");
       // A run with no valid tasks (total 0 — all-invalid, or an open run before any completion) has
@@ -149,11 +158,22 @@ impl RunMetadataStack {
       if total <= 0.0 {
         continue;
       }
+      let terminal = run.fatal + run.error + run.warning + run.no_problem;
+      let unaccounted = (run.total - terminal - run.in_progress).max(0);
+      let effective_in_progress = run.in_progress + unaccounted;
+      let has_in_progress = effective_in_progress > 0;
       for field in ["fatal", "error", "warning", "no_problem", "in_progress"].iter() {
+        let count = if *field == "in_progress" {
+          effective_in_progress as f32
+        } else {
+          run.field_f32(field)
+        };
         runs_meta_vega.push(RunMetadataStack {
+          run_id,
+          has_in_progress,
           severity: (*field).to_string(),
           severity_numeric: TaskStatus::from_key(field).unwrap().raw(),
-          percent: (100.0 * run.field_f32(field)) / total,
+          percent: (100.0 * count) / total,
           total: run.total,
           start_time: run.start_time.clone(),
           end_time: run.end_time.clone(),
@@ -161,6 +181,7 @@ impl RunMetadataStack {
           description: run.description.clone(),
         })
       }
+      run_id += 1;
     }
     runs_meta_vega
   }
@@ -419,8 +440,9 @@ struct RunTallies {
 /// status distribution — the single source of truth shared by [`HistoricalRun::mark_completed`]
 /// (which freezes it) and [`HistoricalRun::with_live_tallies`] (which overlays it on an open run),
 /// so the in-progress numbers are identical to what gets frozen at completion. `in_progress` folds
-/// the not-yet-finished `todo` + `queued` tasks; `total` excludes invalids (as `progress_report`
-/// does).
+/// every unfinished task (`todo` + `queued` + `blocked`, including paused runs) so that
+/// `no_problem + warning + error + fatal + in_progress == total` always holds; `total` excludes
+/// invalids (as `progress_report` does).
 fn live_tally_fields(connection: &mut PgConnection, corpus_id: i32, service_id: i32) -> RunTallies {
   let report = progress_report(connection, corpus_id, service_id);
   let get = |key: &str| *report.get(key).unwrap_or(&0.0);
@@ -431,7 +453,7 @@ fn live_tally_fields(connection: &mut PgConnection, corpus_id: i32, service_id: 
     error: get("error") as i32,
     fatal: get("fatal") as i32,
     invalid: get("invalid") as i32,
-    in_progress: (get("queued") + get("todo")) as i32,
+    in_progress: (get("queued") + get("todo") + get("blocked")) as i32,
   }
 }
 
@@ -441,7 +463,7 @@ fn live_tally_fields(connection: &mut PgConnection, corpus_id: i32, service_id: 
 /// see [`HistoricalRun::overlay_live_tallies`]). The `ANY` filters may select cross pairs that were
 /// not requested; those are dropped via `wanted`, so the result is exact. Folds the status
 /// distribution exactly as [`live_tally_fields`]/`progress_report` do (total excludes invalids;
-/// `in_progress` = the unfinished `todo` + `queued` leases).
+/// `in_progress` = all unfinished `todo` + `queued` + `blocked` tasks).
 fn live_tally_fields_batch(
   connection: &mut PgConnection,
   pairs: &[(i32, i32)],
@@ -481,10 +503,11 @@ fn live_tally_fields_batch(
       TaskStatus::Error => tally.error += count,
       TaskStatus::Fatal => tally.fatal += count,
       TaskStatus::Invalid => tally.invalid += count,
-      // unfinished work: TODO (0) and any positive lease mark (Queued) fold into in_progress
-      TaskStatus::TODO => tally.in_progress += count,
+      // unfinished work: TODO (0), any positive lease mark (Queued), and Blocked (< -5, e.g.
+      // paused) all fold into in_progress so terminal + in_progress == total always holds.
+      TaskStatus::TODO | TaskStatus::Blocked(_) => tally.in_progress += count,
       _ if raw_status > TaskStatus::TODO.raw() => tally.in_progress += count,
-      _ => {}, // Blocked and other negatives count toward total only, as above
+      _ => {},
     }
   }
   out
@@ -514,11 +537,9 @@ impl From<HistoricalRun> for RunMetadata {
       error,
       no_problem,
       in_progress,
-      // Full RFC-3339 UTC timestamp, NOT date-only. The `/history` Vega chart keys each run by
-      // `start_time` at minute granularity (`timeUnit: yearmonthdatehoursminutes`) and
-      // `RunMetadataStack::transform` dedups by this exact string. With date-only granularity every
-      // same-day run shared the key "YYYY-MM-DD", so the dedup collapsed them to a single bar
-      // (e.g. 28 runs on one day → 1 point) and the table's time columns were indistinguishable.
+      // Full RFC-3339 UTC timestamp, NOT date-only. The `/runs` Vega chart keys each bar by
+      // `run_id` with a localized `start_time` label (upgrading colliding same-minute runs to
+      // second precision + ordinal suffix so two runs never stack into a 200% bar).
       // Seconds-precision RFC-3339 matches RunDto's `iso_utc` rendering (zone-unambiguous).
       start_time: start_time
         .and_utc()
@@ -567,6 +588,125 @@ mod tests {
     assert!(
       serde_json::to_string(&stack).is_ok(),
       "the series serializes — the bug was serde failing on a NaN and blanking the chart"
+    );
+  }
+
+  /// Two runs starting in the same minute (or even the same second, including an open run paired
+  /// with a closed run) must each receive a distinct `run_id` and sum to 100% independently — so
+  /// the chart never merges them into a 200% stacked column.
+  #[test]
+  fn transform_assigns_distinct_run_ids_to_same_minute_and_same_second_runs() {
+    let runs = vec![
+      // Open run sharing the exact same second as the closed run below.
+      RunMetadata {
+        total: 100,
+        no_problem: 80,
+        warning: 15,
+        error: 4,
+        fatal: 1,
+        start_time: "2026-11-20T14:05:42Z".to_string(),
+        end_time: String::new(),
+        description: "open run".to_string(),
+        ..Default::default()
+      },
+      // Closed run at the exact same second.
+      RunMetadata {
+        total: 100,
+        no_problem: 75,
+        warning: 15,
+        error: 5,
+        fatal: 5,
+        start_time: "2026-11-20T14:05:42Z".to_string(),
+        end_time: "2026-11-20T14:05:42Z".to_string(),
+        description: "same-second closed run".to_string(),
+        ..Default::default()
+      },
+      // Earlier closed run in the exact same minute (different seconds).
+      RunMetadata {
+        total: 100,
+        no_problem: 70,
+        warning: 20,
+        error: 8,
+        fatal: 2,
+        start_time: "2026-11-20T14:05:10Z".to_string(),
+        end_time: "2026-11-20T14:05:42Z".to_string(),
+        description: "same-minute earlier run".to_string(),
+        ..Default::default()
+      },
+    ];
+    let stack = RunMetadataStack::transform(&runs);
+    assert_eq!(
+      stack.len(),
+      15,
+      "3 runs × 5 severities = 15 rows (none silently dropped)"
+    );
+    for id in 0..3usize {
+      let run_rows: Vec<_> = stack.iter().filter(|row| row.run_id == id).collect();
+      assert_eq!(run_rows.len(), 5, "run_id {id} has all 5 severity rows");
+      let sum: f32 = run_rows.iter().map(|row| row.percent).sum();
+      assert!(
+        (sum - 100.0).abs() < 1e-4,
+        "run_id {id} percentages sum to 100% (got {sum})"
+      );
+    }
+  }
+
+  /// A frozen run whose `total` exceeds `fatal + error + warning + no_problem + in_progress`
+  /// (e.g. a paused run whose `Blocked` tasks were counted in `total` but omitted from
+  /// `in_progress`, leaving only a ~10% stub bar) must fold the unaccounted remainder into
+  /// `in_progress` so its bar still totals 100% and `has_in_progress` marks it intermediate.
+  #[test]
+  fn transform_folds_unaccounted_blocked_tasks_into_in_progress() {
+    let paused_frozen = RunMetadata {
+      total: 1000,
+      no_problem: 70,
+      warning: 20,
+      error: 8,
+      fatal: 2,
+      in_progress: 0, // 900 Blocked tasks were omitted from in_progress when frozen
+      start_time: "2026-10-04T12:00:00Z".to_string(),
+      end_time: "2026-10-05T12:00:00Z".to_string(),
+      description: "paused run".to_string(),
+      ..Default::default()
+    };
+    let finished = RunMetadata {
+      total: 1000,
+      no_problem: 800,
+      warning: 150,
+      error: 40,
+      fatal: 10,
+      in_progress: 0,
+      start_time: "2026-10-06T12:00:00Z".to_string(),
+      end_time: "2026-10-07T12:00:00Z".to_string(),
+      description: "finished run".to_string(),
+      ..Default::default()
+    };
+    let stack = RunMetadataStack::transform(&[paused_frozen, finished]);
+
+    let paused_rows: Vec<_> = stack.iter().filter(|r| r.run_id == 0).collect();
+    assert!(
+      paused_rows.iter().all(|r| r.has_in_progress),
+      "paused run with unaccounted tasks is flagged as intermediate"
+    );
+    let paused_in_progress = paused_rows
+      .iter()
+      .find(|r| r.severity == "in_progress")
+      .unwrap();
+    assert!(
+      (paused_in_progress.percent - 90.0).abs() < 1e-4,
+      "900 unaccounted tasks fold into 90% in_progress (got {})",
+      paused_in_progress.percent
+    );
+    let paused_sum: f32 = paused_rows.iter().map(|r| r.percent).sum();
+    assert!(
+      (paused_sum - 100.0).abs() < 1e-4,
+      "paused run bar totals 100% instead of a 10% stub (got {paused_sum})"
+    );
+
+    let finished_rows: Vec<_> = stack.iter().filter(|r| r.run_id == 1).collect();
+    assert!(
+      finished_rows.iter().all(|r| !r.has_in_progress),
+      "fully completed run is not flagged as intermediate"
     );
   }
 }

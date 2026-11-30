@@ -1183,6 +1183,24 @@ span.history-footnote {
   padding: 1rem 1.15rem;
   margin: 0 auto 1.5rem;
 }
+.history-chart-controls {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+  font-size: var(--fs-sm);
+  color: var(--ink-muted);
+}
+.history-chart-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  font-weight: normal;
+  cursor: pointer;
+  user-select: none;
+}
 .history-chart #vis {
   width: 100%;
 }
