@@ -1,5 +1,11 @@
 <!-- Container for the visualization -->
 <div class="history-chart">
+  <div class="history-chart-controls" id="history-chart-controls" hidden>
+    <label>
+      <input type="checkbox" id="toggle-intermediate-runs">
+      <span id="toggle-intermediate-label">Show intermediate runs</span>
+    </label>
+  </div>
   <div id="vis"></div>
 </div>
 
@@ -8,11 +14,143 @@
   // Vega renders an SVG with explicit colors (it can't read CSS custom properties directly), so we
   // read the tokens off <html> with getComputedStyle and feed them into the Vega config + the
   // severity colour scale — then re-render when the theme toggles (the nav switches data-theme).
+  function formatRunTime(iso, withSeconds) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    try {
+      var opts = {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+      };
+      if (withSeconds) opts.second = '2-digit';
+      return new Intl.DateTimeFormat(undefined, opts).format(d);
+    } catch (e) {
+      return iso;
+    }
+  }
+
+  // Assign every run a strictly-unique x-axis label in chronological order so Vega-Lite can never
+  // merge two runs into one column. Previously `x` grouped by `timeUnit: yearmonthdatehoursminutes`
+  // with `y: { aggregate: "sum" }`, so any two runs starting in the same minute (or an open run
+  // overlapping a closed run, or a DST fallback hour) collapsed into a single 200% bar.
+  // When `includeIntermediate` is false, runs with `in_progress > 0` (including paused/partial
+  // runs whose unfinished tasks were folded into `in_progress`) are filtered out.
+  function prepareHistoryData(rows, includeIntermediate) {
+    var byRun = Object.create(null);
+    var allRuns = [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var key = String(r.run_id != null ? r.run_id : i);
+      if (!byRun[key]) {
+        var ts = Date.parse(r.start_time);
+        var entry = {
+          run_id: r.run_id != null ? r.run_id : i,
+          start_time: r.start_time,
+          ts: isNaN(ts) ? 0 : ts,
+          intermediate: false,
+          rows: []
+        };
+        byRun[key] = entry;
+        allRuns.push(entry);
+      }
+      if (r.has_in_progress || (r.severity === 'in_progress' && r.percent > 0)) {
+        byRun[key].intermediate = true;
+      }
+      byRun[key].rows.push(r);
+    }
+    var intermediateCount = 0;
+    var runs = [];
+    for (var i = 0; i < allRuns.length; i++) {
+      if (allRuns[i].intermediate) intermediateCount++;
+      if (includeIntermediate || !allRuns[i].intermediate) {
+        runs.push(allRuns[i]);
+      }
+    }
+    // Chronological order (oldest left, newest right). `HistoricalRun::find_by` returns
+    // newest-first, so when two runs truncate to the same RFC-3339 second, the larger `run_id`
+    // is the older run and comes first.
+    runs.sort(function (a, b) {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return b.run_id - a.run_id;
+    });
+
+    // Pass 1: minute-granularity labels (matching the table's localtime.js format).
+    var minuteCounts = Object.create(null);
+    for (var i = 0; i < runs.length; i++) {
+      runs[i].label = formatRunTime(runs[i].start_time, false);
+      minuteCounts[runs[i].label] = (minuteCounts[runs[i].label] || 0) + 1;
+    }
+    // Pass 2: upgrade colliding same-minute runs to second granularity.
+    var labelCounts = Object.create(null);
+    for (var i = 0; i < runs.length; i++) {
+      if (minuteCounts[runs[i].label] > 1) {
+        runs[i].label = formatRunTime(runs[i].start_time, true);
+      }
+      labelCounts[runs[i].label] = (labelCounts[runs[i].label] || 0) + 1;
+    }
+    // Pass 3: if two runs still share the exact same formatted timestamp (same second, or DST
+    // fallback hour), append an ordinal suffix so every bar has a strictly-unique x key.
+    var seen = Object.create(null);
+    var domain = [];
+    var values = [];
+    for (var i = 0; i < runs.length; i++) {
+      var lbl = runs[i].label;
+      if (labelCounts[lbl] > 1) {
+        seen[lbl] = (seen[lbl] || 0) + 1;
+        lbl = lbl + ' (#' + seen[lbl] + ')';
+      }
+      domain.push(lbl);
+      for (var j = 0; j < runs[i].rows.length; j++) {
+        var row = runs[i].rows[j];
+        var copy = Object.assign({}, row, {
+          run_label: lbl,
+          end_label: row.end_time ? formatRunTime(row.end_time, false) : 'ongoing'
+        });
+        values.push(copy);
+      }
+    }
+    return {
+      values: values,
+      domain: domain,
+      totalRuns: allRuns.length,
+      intermediateCount: intermediateCount,
+      shownRuns: runs.length
+    };
+  }
+
+  var rawHistoryValues = {{ history_serialized | safe}};
+  var historyProbe = prepareHistoryData(rawHistoryValues, true);
+  // Hide intermediate (`in_progress > 0`) runs by default whenever at least one finished run
+  // exists; if every run is still intermediate (e.g. a brand-new service), show them so the
+  // chart isn't blank.
+  var showIntermediateRuns =
+    historyProbe.totalRuns > 0 && historyProbe.intermediateCount === historyProbe.totalRuns;
+
+  var historyControlsEl = document.getElementById('history-chart-controls');
+  var intermediateToggleEl = document.getElementById('toggle-intermediate-runs');
+  var intermediateLabelEl = document.getElementById('toggle-intermediate-label');
+  if (historyProbe.intermediateCount > 0 && historyControlsEl && intermediateToggleEl) {
+    historyControlsEl.hidden = false;
+    intermediateToggleEl.checked = showIntermediateRuns;
+    if (intermediateLabelEl) {
+      intermediateLabelEl.textContent =
+        'Show intermediate runs (' + historyProbe.intermediateCount + ' with in_progress > 0)';
+    }
+    intermediateToggleEl.addEventListener('change', function () {
+      showIntermediateRuns = intermediateToggleEl.checked;
+      renderHistoryChart();
+    });
+  }
+
   var historySpec = {
     "$schema": "https://vega.github.io/schema/vega-lite/v3.json",
     "autosize": { "type": "pad" },
     "data": {
-      "values": {{ history_serialized | safe}}
+      "values": []
     },
     "title": {
       "text": "Success rates from {{ global.history_length }} runs of {{global.service_name}} over {{global.corpus_name}}",
@@ -21,17 +159,22 @@
     "mark": "bar",
     "encoding": {
       "x": {
-        "field": "start_time", "type": "ordinal", "timeUnit": "yearmonthdatehoursminutes",
-        "axis": { "labelAngle": -90, "orient": "bottom" }
+        "field": "run_label", "type": "ordinal",
+        "sort": null,
+        "scale": { "domain": [] },
+        "axis": { "labelAngle": -90, "orient": "bottom", "title": "Start time" }
       },
-      "y": { "aggregate": "sum", "field": "percent", "type": "quantitative" },
+      "y": {
+        "field": "percent", "type": "quantitative", "stack": "zero",
+        "axis": { "title": "Percent" }
+      },
       "tooltip": [
         { "field": "description", "type": "nominal" },
         { "field": "severity", "type": "nominal" },
         { "field": "percent", "type": "quantitative", "format": ".2f" },
         { "field": "total", "type": "ordinal" },
-        { "field": "start_time", "type": "ordinal", "timeUnit": "yearmonthdate" },
-        { "field": "end_time", "type": "ordinal", "timeUnit": "yearmonthdate" }
+        { "field": "run_label", "type": "nominal", "title": "start_time" },
+        { "field": "end_label", "type": "nominal", "title": "end_time" }
       ],
       "color": {
         "field": "severity", "type": "nominal",
@@ -52,7 +195,14 @@
     var bg = cortexToken('--bg-elev');
     var rule = cortexToken('--rule');
     var sans = cortexToken('--sans') || 'sans-serif';
+    var prepared = prepareHistoryData(rawHistoryValues, showIntermediateRuns);
     var spec = JSON.parse(JSON.stringify(historySpec));
+    spec.data.values = prepared.values;
+    spec.encoding.x.scale.domain = prepared.domain;
+    spec.title.text =
+      'Success rates from ' + prepared.shownRuns +
+      (prepared.shownRuns === 1 ? ' run' : ' runs') +
+      ' of {{global.service_name}} over {{global.corpus_name}}';
     // Vibrant outcome palette from the design tokens, tuned per light/dark theme — domain order is
     // fatal, error, warning, no_problem, in_progress (see public/css/cortex.css `--chart-*`). These
     // are chart-fill colors, decoupled from the WCAG-text-tuned status tokens (like --bar-warn).

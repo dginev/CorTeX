@@ -43,7 +43,7 @@
           {% for run in runs %}
           <tr>
             <td class="left"><time datetime="{{run.start_time}}">{{run.start_time}}</time></td>
-            <td class="left">{% if run.completed %}<time datetime="{{run.end_time}}">{{run.end_time}}</time>{% else %}<em>ongoing</em>{% if run.in_progress > 0 %} &middot; {{run.in_progress}} in&nbsp;progress{% endif %}{% endif %}</td>
+            <td class="left">{% if run.completed %}<time datetime="{{run.end_time}}">{{run.end_time}}</time>{% set unfinished = run.total - run.no_problem - run.warning - run.error - run.fatal %}{% if unfinished > 0 %} <span class="muted">&middot; {{ unfinished | group_thousands }} unfinished</span>{% endif %}{% else %}<em>ongoing</em>{% if run.in_progress > 0 %} &middot; {{ run.in_progress | group_thousands }} in&nbsp;progress{% endif %}{% endif %}</td>
             <td class="left">{{run.owner}}</td>
             <td class="left">{{run.description}}</td>
             <td class="right">{{ run.total | group_thousands }}</td>
