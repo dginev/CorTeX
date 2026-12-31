@@ -58,7 +58,7 @@ tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "fs", "ti
 # ~8500/s — see docs/DISPATCHER_5B_ROOT_CAUSE.md.
 zeromq = "0.7.0"
 dotenvy = "0.15.7"
-figment = { version = "0.10", features = ["toml", "env"] }
+figment = { version = "0.11", features = ["toml", "env"] }
 toml = "1.1"
 chrono = "0.4.45"
 # strftime `%Z` for the report-time zone abbreviation (chrono's %Z only yields the numeric offset
